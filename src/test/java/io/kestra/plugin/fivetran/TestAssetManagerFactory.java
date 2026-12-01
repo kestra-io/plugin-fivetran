@@ -5,9 +5,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.kestra.core.assets.AssetEmitContext;
 import io.kestra.core.assets.AssetManagerFactory;
 import io.kestra.core.runners.AssetEmit;
 import io.kestra.core.runners.AssetEmitter;
+import io.kestra.core.runners.RunContext;
 
 import io.micronaut.context.annotation.Replaces;
 import jakarta.inject.Singleton;
@@ -21,7 +23,7 @@ public class TestAssetManagerFactory extends AssetManagerFactory {
     private final AtomicInteger failedEmitAttempts = new AtomicInteger();
 
     @Override
-    public AssetEmitter of(boolean enable) {
+    public AssetEmitter of(RunContext runContext, AssetEmitContext context, boolean enable) {
         if (throwUnsupportedOperationOnEmit) {
             return new ThrowingAssetEmitter();
         }
@@ -38,7 +40,7 @@ public class TestAssetManagerFactory extends AssetManagerFactory {
 
     /**
      * Makes the next emitter's {@code emit()} throw {@link UnsupportedOperationException}, mirroring the
-     * real {@link AssetManagerFactory#of(boolean)} default on OSS where the EE emitter isn't available.
+     * real {@link AssetManagerFactory#of(RunContext, AssetEmitContext, boolean)} default on OSS where the EE emitter isn't available.
      */
     public void throwUnsupportedOperationOnEmit(boolean throwing) {
         this.throwUnsupportedOperationOnEmit = throwing;
