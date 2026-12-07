@@ -7,3 +7,12 @@ kestra:
     type: local
     local:
       base-path: /tmp/unittest
+
+# micronaut-grpc-server-runtime comes in transitively and starts its own gRPC server
+# on a port picked with SocketUtils.findAvailableTcpPort() in the test environment:
+# the port is only probed, not reserved, so another bind can take it first and the
+# test context fails with "Address already in use". Kestra's worker controller builds
+# its own server (kestra.controller.port) and nothing is served on this one.
+grpc:
+  server:
+    enabled: false
