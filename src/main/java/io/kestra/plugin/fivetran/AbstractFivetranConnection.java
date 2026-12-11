@@ -14,8 +14,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.apache.hc.core5.http.Method;
 
@@ -27,7 +30,6 @@ import io.kestra.core.http.HttpRequest;
 import io.kestra.core.http.HttpResponse;
 import io.kestra.core.http.client.HttpClient;
 import io.kestra.core.http.client.HttpClientException;
-import io.kestra.core.http.client.HttpClientRequestException;
 import io.kestra.core.http.client.HttpClientResponseException;
 import io.kestra.core.http.client.configurations.BasicAuthConfiguration;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
@@ -48,7 +50,6 @@ import io.kestra.core.runners.AssetEmit;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.FileSerde;
 import io.kestra.core.serializers.JacksonMapper;
-import io.kestra.core.utils.RetryUtils;
 import io.kestra.plugin.fivetran.models.Connector;
 import io.kestra.plugin.fivetran.models.ConnectorResponse;
 import io.kestra.plugin.fivetran.models.ConnectorSchema;
@@ -82,6 +83,12 @@ public abstract class AbstractFivetranConnection extends Task {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final int SERVER_ERROR_MIN = 500;
     private static final int SERVER_ERROR_MAX = 599;
+
+    // Status codes retried for GET/HEAD: a 429 or any 5xx.
+    private static final List<Integer> READ_RETRIABLE_CODES = Stream.concat(
+        Stream.of(TOO_MANY_REQUESTS),
+        IntStream.rangeClosed(SERVER_ERROR_MIN, SERVER_ERROR_MAX).boxed()
+    ).toList();
     // Upper bound on how far to walk the exception cause chain, so a cyclic chain cannot loop forever.
     private static final int MAX_CAUSE_CHAIN_DEPTH = 16;
 
@@ -129,11 +136,12 @@ public abstract class AbstractFivetranConnection extends Task {
     @Schema(
         title = "HTTP client options",
         description = """
-            Optional Kestra HTTP configuration (timeouts, proxy) applied to Fivetran calls. Its `retry` policy, when \
-            set, replaces `maxAttempts` and `initialRetryDelay` as the plugin's retry policy; it is applied once by \
-            the plugin, never stacked with the HTTP client's own retry. Its `retryOnStatusCodes`, \
-            `retryOnStatusCodesByMethod` and `retryableTransportFailureMethods` fields are ignored: only read calls \
-            are retried, on a 429, a 5xx, a read timeout or a refused connection."""
+            Optional Kestra HTTP configuration (timeouts, proxy, retry) applied to Fivetran calls. Set \
+            `options.retry` to customize the retry policy; when it is unset, an exponential policy built from \
+            `maxAttempts` and `initialRetryDelay` is used. User-set `retryOnStatusCodes`, \
+            `retryOnStatusCodesByMethod` and `retryableTransportFailureMethods` are kept; unset ones default to \
+            retrying GET and HEAD calls on a 429 or any 5xx, never retrying the sync trigger on a status code, and \
+            retrying only a refused connection among transport failures."""
     )
     @PluginProperty(group = "advanced")
     protected HttpConfiguration options;
@@ -173,43 +181,63 @@ public abstract class AbstractFivetranConnection extends Task {
             .addHeader("Accept", "application/json;version=2")
             .build();
 
-        HttpConfiguration.HttpConfigurationBuilder builder = this.options != null ? this.options.toBuilder() : HttpConfiguration.builder();
-
-        builder.auth(BasicAuthConfiguration.builder().username(apiKey).password(apiSecret).build());
-        // Retries are owned by the loop below. Core's own HTTP retry is turned off so a user-set `options.retry`
-        // cannot run inside it and multiply the attempts; that policy drives the loop instead.
-        var userRetry = this.options != null ? this.options.getRetry() : null;
-        builder.retry(Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(30)).maxAttempts(1).build());
-
-        HttpConfiguration httpConfiguration = builder.build();
-
-        var retryPolicy = userRetry != null ? userRetry : defaultRetry(runContext);
-
-        try (HttpClient client = new HttpClient(runContext, httpConfiguration)) {
-            return RetryUtils.<HttpResponse<RES>, HttpClientException> of(
-                retryPolicy,
-                // On exhausted retries, surface the original error instead of RetryUtils' RetryFailed,
-                // so the task keeps the real HTTP status/cause and request()'s declared type stays honest.
-                failed -> failed.getCause() instanceof HttpClientException hce
-                    ? hce
-                    : new HttpClientRequestException(failed.getMessage(), request, failed.getCause())
-            ).run(
-                (res, throwable) -> isRetriableTransientError(throwable, request.getMethod()),
-                () ->
-                {
-                    HttpResponse<String> response = client.request(request, String.class);
-                    RES parsedResponse = MAPPER.readValue(response.getBody(), responseType);
-                    return HttpResponse.<RES> builder()
-                        .request(request)
-                        .body(parsedResponse)
-                        .headers(response.getHeaders())
-                        .status(response.getStatus())
-                        .build();
-                }
-            );
+        try (HttpClient client = new HttpClient(runContext, httpConfiguration(runContext))) {
+            HttpResponse<String> response = client.request(request, String.class);
+            RES parsedResponse = MAPPER.readValue(response.getBody(), responseType);
+            return HttpResponse.<RES> builder()
+                .request(request)
+                .body(parsedResponse)
+                .headers(response.getHeaders())
+                .status(response.getStatus())
+                .build();
         } catch (IOException e) {
             throw new RuntimeException("Error executing HTTP request", e);
         }
+    }
+
+    /**
+     * Builds the HTTP configuration of a call from {@link #options}: the HTTP client owns the retry. Anything the
+     * user set is kept; only unset parts get the plugin defaults, which keep the plugin's former behavior: an
+     * exponential policy from {@code maxAttempts}/{@code initialRetryDelay}, GET/HEAD retried on a 429 or any 5xx,
+     * writes never retried on a status, and only a refused connection retried among transport failures.
+     */
+    HttpConfiguration httpConfiguration(RunContext runContext) throws IllegalVariableEvaluationException {
+        var builder = this.options != null ? this.options.toBuilder() : HttpConfiguration.builder();
+        builder.auth(BasicAuthConfiguration.builder().username(apiKey).password(apiSecret).build());
+
+        // Core's builder fills the retry fields with its defaults, so a field equal to that default counts as unset.
+        var defaults = HttpConfiguration.builder().build();
+
+        if (this.options == null || isUnsetRetry(this.options.getRetry(), defaults.getRetry())) {
+            builder.retry(defaultRetry(runContext));
+        }
+
+        if (
+            this.options == null || (this.options.getRetryOnStatusCodesByMethod() == null
+                && Objects.equals(this.options.getRetryOnStatusCodes(), defaults.getRetryOnStatusCodes()))
+        ) {
+            // Core never retries a write on a status code unless it has an entry here, so the sync trigger is not re-sent.
+            builder.retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", READ_RETRIABLE_CODES, "HEAD", READ_RETRIABLE_CODES)));
+        }
+
+        if (this.options == null || Objects.equals(this.options.getRetryableTransportFailureMethods(), defaults.getRetryableTransportFailureMethods())) {
+            // Core always retries a refused connection, for any method, since the request never reached Fivetran.
+            // Other transport failures (e.g. a reset) may follow a request Fivetran received, so they are not retried.
+            builder.retryableTransportFailureMethods(Property.ofValue(List.of()));
+        }
+
+        return builder.build();
+    }
+
+    private static boolean isUnsetRetry(AbstractRetry retry, AbstractRetry coreDefault) {
+        if (retry == null) {
+            return true;
+        }
+        return retry instanceof Exponential e && coreDefault instanceof Exponential d
+            && Objects.equals(e.getInterval(), d.getInterval())
+            && Objects.equals(e.getMaxInterval(), d.getMaxInterval())
+            && Objects.equals(e.getDelayFactor(), d.getDelayFactor())
+            && Objects.equals(e.getMaxAttempts(), d.getMaxAttempts());
     }
 
     private AbstractRetry defaultRetry(RunContext runContext) throws IllegalVariableEvaluationException {
