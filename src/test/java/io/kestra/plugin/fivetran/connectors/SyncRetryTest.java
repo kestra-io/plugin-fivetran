@@ -6,6 +6,8 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.DisplayName;
@@ -20,8 +22,10 @@ import com.google.common.collect.ImmutableMap;
 import io.kestra.core.http.client.HttpClientRequestException;
 import io.kestra.core.http.client.HttpClientResponseException;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.http.client.configurations.TimeoutConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.retrys.Constant;
 import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
@@ -40,6 +44,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.verify;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -163,7 +168,12 @@ class SyncRetryTest {
                 .willReturn(aResponse().withStatus(500))
         );
 
-        assertThrows(HttpClientResponseException.class, () -> syncTask(wmRuntimeInfo.getHttpBaseUrl()).run(runContext()));
+        var options = HttpConfiguration.builder()
+            .enabledTcpExtendedKeepAlive(Property.ofValue(false))
+            .retry(Constant.builder().interval(Duration.ofMillis(10)).maxAttempts(2).build())
+            .retryOnStatusCodesByMethod(Property.ofValue(Map.of("POST", List.of(500))))
+            .build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
 
         verify(exactly(1), postRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID + "/sync")));
     }
@@ -521,6 +531,61 @@ class SyncRetryTest {
         // it: each attempt costs the same number of requests as without options.
         var perAttempt = withoutOptions / 2;
         verify(exactly(perAttempt * 3), getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID)));
+    }
+
+    @Test
+    void retriesAnExplicitlyConfiguredReadStatus(WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/" + CONNECTOR_ID);
+        stubFor(get(connector).willReturn(aResponse().withStatus(409)));
+        var options = HttpConfiguration.builder()
+            .enabledTcpExtendedKeepAlive(Property.ofValue(false))
+            .retry(Constant.builder().interval(Duration.ofMillis(10)).maxAttempts(2).build())
+            .retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", List.of(409))))
+            .build();
+
+        var thrown = assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
+
+        assertEquals(409, thrown.getResponse().getStatus().getCode());
+        verify(exactly(2), getRequestedFor(connector));
+    }
+
+    @Test
+    void serverErrorThenTimeoutSharesOneAttemptBudget(WireMockRuntimeInfo wmRuntimeInfo) {
+        assertSharedAttemptBudget(false, wmRuntimeInfo);
+    }
+
+    @Test
+    void timeoutThenServerErrorSharesOneAttemptBudget(WireMockRuntimeInfo wmRuntimeInfo) {
+        assertSharedAttemptBudget(true, wmRuntimeInfo);
+    }
+
+    private void assertSharedAttemptBudget(boolean timeoutFirst, WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/" + CONNECTOR_ID);
+        var timeout = aResponse().withStatus(200).withFixedDelay(1000);
+        var serverError = aResponse().withStatus(500);
+        stubFor(
+            get(connector).inScenario(SYNC_SCENARIO).whenScenarioStateIs(Scenario.STARTED)
+                .willSetStateTo("SECOND_ATTEMPT").willReturn(timeoutFirst ? timeout : serverError)
+        );
+        stubFor(
+            get(connector).inScenario(SYNC_SCENARIO).whenScenarioStateIs("SECOND_ATTEMPT")
+                .willReturn(timeoutFirst ? serverError : timeout)
+        );
+        var options = HttpConfiguration.builder()
+            .enabledTcpExtendedKeepAlive(Property.ofValue(false))
+            .retry(Constant.builder().interval(Duration.ofMillis(10)).maxAttempts(2).build())
+            .timeout(TimeoutConfiguration.builder().readIdleTimeout(Property.ofValue(Duration.ofMillis(350))).build())
+            .build();
+
+        var task = retryTask(wmRuntimeInfo.getHttpBaseUrl(), options);
+        if (timeoutFirst) {
+            var thrown = assertThrows(HttpClientResponseException.class, () -> task.run(runContext()));
+            assertEquals(500, thrown.getResponse().getStatus().getCode());
+        } else {
+            var thrown = assertThrows(HttpClientRequestException.class, () -> task.run(runContext()));
+            assertTrue(hasCause(thrown, SocketTimeoutException.class), "cause chain of: " + thrown);
+        }
+        verify(exactly(2), getRequestedFor(connector));
     }
 
     private static Sync retryTask(String baseUrl, HttpConfiguration options) {

@@ -8,6 +8,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -16,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import org.apache.hc.core5.http.Method;
 
@@ -43,12 +45,12 @@ import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.AssetFailureBehavior;
 import io.kestra.core.models.tasks.Task;
 import io.kestra.core.models.tasks.retrys.AbstractRetry;
+import io.kestra.core.models.tasks.retrys.Constant;
 import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.AssetEmit;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.FileSerde;
 import io.kestra.core.serializers.JacksonMapper;
-import io.kestra.core.utils.RetryUtils;
 import io.kestra.plugin.fivetran.models.Connector;
 import io.kestra.plugin.fivetran.models.ConnectorResponse;
 import io.kestra.plugin.fivetran.models.ConnectorSchema;
@@ -58,6 +60,7 @@ import io.kestra.plugin.fivetran.models.DestinationResponse;
 import io.kestra.plugin.fivetran.models.SchemaTable;
 import io.kestra.plugin.fivetran.models.TableBreakdown;
 
+import dev.failsafe.RetryPolicyBuilder;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -82,6 +85,14 @@ public abstract class AbstractFivetranConnection extends Task {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final int SERVER_ERROR_MIN = 500;
     private static final int SERVER_ERROR_MAX = 599;
+    private static final List<Integer> READ_RETRY_STATUS_CODES = IntStream
+        .concat(IntStream.of(TOO_MANY_REQUESTS), IntStream.rangeClosed(SERVER_ERROR_MIN, SERVER_ERROR_MAX))
+        .boxed()
+        .toList();
+    private static final AbstractRetry SINGLE_ATTEMPT = Constant.builder()
+        .interval(Duration.ofSeconds(1))
+        .maxAttempts(1)
+        .build();
     // Upper bound on how far to walk the exception cause chain, so a cyclic chain cannot loop forever.
     private static final int MAX_CAUSE_CHAIN_DEPTH = 16;
 
@@ -129,11 +140,11 @@ public abstract class AbstractFivetranConnection extends Task {
     @Schema(
         title = "HTTP client options",
         description = """
-            Optional Kestra HTTP configuration (timeouts, proxy) applied to Fivetran calls. Its `retry` policy, when \
-            set, replaces `maxAttempts` and `initialRetryDelay` as the plugin's retry policy; it is applied once by \
-            the plugin, never stacked with the HTTP client's own retry. Its `retryOnStatusCodes`, \
-            `retryOnStatusCodesByMethod` and `retryableTransportFailureMethods` fields are ignored: only read calls \
-            are retried, on a 429, a 5xx, a read timeout or a refused connection."""
+            Optional Kestra HTTP configuration (timeouts, proxy) applied to Fivetran calls. Its `retry` policy \
+            controls the HTTP client's attempt budget in place of `maxAttempts` and `initialRetryDelay`. Only \
+            GET and HEAD use this policy. They retry on 429, 5xx, read timeouts and refused connections by default. \
+            Use `retryOnStatusCodesByMethod` to override the status codes for GET or HEAD. The global \
+            `retryOnStatusCodes` and `retryableTransportFailureMethods` options do not change the Fivetran defaults."""
     )
     @PluginProperty(group = "advanced")
     protected HttpConfiguration options;
@@ -175,40 +186,58 @@ public abstract class AbstractFivetranConnection extends Task {
 
         HttpConfiguration.HttpConfigurationBuilder builder = this.options != null ? this.options.toBuilder() : HttpConfiguration.builder();
 
-        builder.auth(BasicAuthConfiguration.builder().username(apiKey).password(apiSecret).build());
-        // Retries are owned by the loop below. Core's own HTTP retry is turned off so a user-set `options.retry`
-        // cannot run inside it and multiply the attempts; that policy drives the loop instead.
+        boolean readOnly = isReadOnlyMethod(request.getMethod());
         var userRetry = this.options != null ? this.options.getRetry() : null;
-        builder.retry(Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(30)).maxAttempts(1).build());
-
-        HttpConfiguration httpConfiguration = builder.build();
-
         var retryPolicy = userRetry != null ? userRetry : defaultRetry(runContext);
+        HttpConfiguration httpConfiguration = builder
+            .auth(BasicAuthConfiguration.builder().username(apiKey).password(apiSecret).build())
+            .retry(readOnly ? new ReadRetry(retryPolicy) : SINGLE_ATTEMPT)
+            .retryOnStatusCodes(Property.ofValue(READ_RETRY_STATUS_CODES))
+            // Use the narrower plugin predicate for transport failures, not the broad method-based default.
+            .retryableTransportFailureMethods(Property.ofValue(List.of()))
+            .build();
 
         try (HttpClient client = new HttpClient(runContext, httpConfiguration)) {
-            return RetryUtils.<HttpResponse<RES>, HttpClientException> of(
-                retryPolicy,
-                // On exhausted retries, surface the original error instead of RetryUtils' RetryFailed,
-                // so the task keeps the real HTTP status/cause and request()'s declared type stays honest.
-                failed -> failed.getCause() instanceof HttpClientException hce
-                    ? hce
-                    : new HttpClientRequestException(failed.getMessage(), request, failed.getCause())
-            ).run(
-                (res, throwable) -> isRetriableTransientError(throwable, request.getMethod()),
-                () ->
-                {
-                    HttpResponse<String> response = client.request(request, String.class);
-                    RES parsedResponse = MAPPER.readValue(response.getBody(), responseType);
-                    return HttpResponse.<RES> builder()
-                        .request(request)
-                        .body(parsedResponse)
-                        .headers(response.getHeaders())
-                        .status(response.getStatus())
-                        .build();
-                }
-            );
+            HttpResponse<String> response = client.request(request, String.class);
+            RES parsedResponse = MAPPER.readValue(response.getBody(), responseType);
+            return HttpResponse.<RES> builder()
+                .request(request)
+                .body(parsedResponse)
+                .headers(response.getHeaders())
+                .status(response.getStatus())
+                .build();
+        } catch (RuntimeException e) {
+            // Kestra 2.1 leaves some transport failures, including read timeouts, wrapped in RuntimeException.
+            if (readOnly && isRetriableTransportError(e)) {
+                throw new HttpClientRequestException(e.getMessage(), request, e);
+            }
+            throw e;
         } catch (IOException e) {
             throw new RuntimeException("Error executing HTTP request", e);
+        }
+    }
+
+    private static final class ReadRetry extends AbstractRetry {
+        private final AbstractRetry delegate;
+
+        private ReadRetry(AbstractRetry delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String getType() {
+            return delegate.getType();
+        }
+
+        @Override
+        public Instant nextRetryDate(Integer attemptCount, Instant lastAttempt) {
+            return delegate.nextRetryDate(attemptCount, lastAttempt);
+        }
+
+        @Override
+        public <T> RetryPolicyBuilder<T> toPolicy() {
+            // Add the wrapped timeout cases to the same policy that handles HTTP status codes.
+            return delegate.<T> toPolicy().handleIf(AbstractFivetranConnection::isRetriableTransportError);
         }
     }
 
@@ -288,6 +317,10 @@ public abstract class AbstractFivetranConnection extends Task {
             return code == TOO_MANY_REQUESTS || (code >= SERVER_ERROR_MIN && code <= SERVER_ERROR_MAX);
         }
 
+        return isRetriableTransportError(throwable);
+    }
+
+    private static boolean isRetriableTransportError(Throwable throwable) {
         // Core wraps transport failures inconsistently (HttpClientRequestException for a SocketException
         // or TLS failure, RuntimeException for other IOExceptions), so match the cause chain rather than
         // the wrapper type. Only a read timeout or a refused connection is worth retrying. A bad host,

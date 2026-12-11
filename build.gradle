@@ -59,6 +59,8 @@ dependencies {
     // Kestra
     annotationProcessor group: "io.kestra", name: "processor", version: kestraVersion
     compileOnly group: "io.kestra", name: "core", version: kestraVersion
+    // Provided by Kestra at runtime; needed to extend AbstractRetry's policy builder.
+    compileOnly "dev.failsafe:failsafe"
 }
 
 
