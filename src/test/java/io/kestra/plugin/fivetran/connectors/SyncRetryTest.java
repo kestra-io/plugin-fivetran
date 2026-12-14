@@ -526,44 +526,36 @@ class SyncRetryTest {
     }
 
     @Test
-    @DisplayName("Should honor a user-set retryOnStatusCodesByMethod instead of the plugin's default codes")
-    void userRetryOnStatusCodesByMethodIsHonored(WireMockRuntimeInfo wmRuntimeInfo) {
-        stubFor(get(urlEqualTo("/v2/connectors/" + CONNECTOR_ID)).willReturn(aResponse().withStatus(503)));
+    @DisplayName("Should keep the plugin's default status codes when only options.retry is set")
+    void pluginStatusCodesApplyWhenOnlyRetryIsSet(WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/%s".formatted(CONNECTOR_ID));
+        // Core's own default codes (502, 503, 504) would not retry a 500.
+        stubFor(get(connector).willReturn(aResponse().withStatus(500)));
 
-        // Only a 500 is retryable for GET here, so the 503 must fail on the first request.
-        var options = HttpConfiguration.builder()
-            .retry(Exponential.builder().interval(Duration.ofMillis(10)).maxInterval(Duration.ofMillis(50)).maxAttempts(3).build())
-            .retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", List.of(500))))
-            .build();
+        var options = HttpConfiguration.builder().retry(fastRetry()).build();
         assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
 
-        int withCustomCodes = findAll(getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID))).size();
-        resetAllRequests();
-        var defaultCodes = options.toBuilder().retryOnStatusCodesByMethod(null).build();
-        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), defaultCodes).run(runContext()));
-        int withDefaultCodes = findAll(getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID))).size();
-
-        assertTrue(withDefaultCodes == withCustomCodes * 3, "default: " + withDefaultCodes + ", custom: " + withCustomCodes);
+        verify(exactly(3), getRequestedFor(connector));
     }
 
     @Test
-    @DisplayName("Should honor a user-set retryOnStatusCodes instead of the plugin's default codes")
-    void userRetryOnStatusCodesIsHonored(WireMockRuntimeInfo wmRuntimeInfo) {
-        stubFor(get(urlEqualTo("/v2/connectors/" + CONNECTOR_ID)).willReturn(aResponse().withStatus(503)));
+    @DisplayName("Should honor user-set status codes over the plugin's defaults")
+    void userStatusCodesAreHonored(WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/%s".formatted(CONNECTOR_ID));
+        stubFor(get(connector).willReturn(aResponse().withStatus(500)));
 
-        var options = HttpConfiguration.builder()
-            .retry(Exponential.builder().interval(Duration.ofMillis(10)).maxInterval(Duration.ofMillis(50)).maxAttempts(3).build())
-            .retryOnStatusCodes(Property.ofValue(List.of(500)))
-            .build();
-        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
-        int withCustomCodes = findAll(getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID))).size();
+        var byCodes = HttpConfiguration.builder().retry(fastRetry()).retryOnStatusCodes(Property.ofValue(List.of(502))).build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), byCodes).run(runContext()));
+        verify(exactly(1), getRequestedFor(connector));
 
         resetAllRequests();
-        var defaultCodes = HttpConfiguration.builder().retry(options.getRetry()).build();
-        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), defaultCodes).run(runContext()));
-        int withDefaultCodes = findAll(getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID))).size();
+        var byMethod = HttpConfiguration.builder().retry(fastRetry()).retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", List.of(502)))).build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), byMethod).run(runContext()));
+        verify(exactly(1), getRequestedFor(connector));
+    }
 
-        assertTrue(withDefaultCodes == withCustomCodes * 3, "default: " + withDefaultCodes + ", custom: " + withCustomCodes);
+    private static Exponential fastRetry() {
+        return Exponential.builder().interval(Duration.ofMillis(10)).maxInterval(Duration.ofMillis(50)).maxAttempts(3).build();
     }
 
     private static Sync retryTask(String baseUrl, HttpConfiguration options) {

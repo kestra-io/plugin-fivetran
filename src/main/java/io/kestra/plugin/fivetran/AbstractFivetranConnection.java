@@ -136,12 +136,11 @@ public abstract class AbstractFivetranConnection extends Task {
     @Schema(
         title = "HTTP client options",
         description = """
-            Optional Kestra HTTP configuration (timeouts, proxy, retry) applied to Fivetran calls. Set \
-            `options.retry` to customize the retry policy; when it is unset, an exponential policy built from \
-            `maxAttempts` and `initialRetryDelay` is used. User-set `retryOnStatusCodes`, \
-            `retryOnStatusCodesByMethod` and `retryableTransportFailureMethods` are kept; unset ones default to \
-            retrying GET and HEAD calls on a 429 or any 5xx, never retrying the sync trigger on a status code, and \
-            retrying only a refused connection among transport failures."""
+            Optional Kestra HTTP configuration (timeouts, proxy, retry) applied to Fivetran calls. When `retry` is \
+            unset, an exponential policy built from `maxAttempts` and `initialRetryDelay` is used. When \
+            `retryOnStatusCodes`, `retryOnStatusCodesByMethod` and `retryableTransportFailureMethods` are unset, \
+            GET and HEAD calls are retried on a 429 or any 5xx, and only a refused connection is retried among \
+            transport failures."""
     )
     @PluginProperty(group = "advanced")
     protected HttpConfiguration options;
@@ -182,8 +181,8 @@ public abstract class AbstractFivetranConnection extends Task {
             .build();
 
         try (HttpClient client = new HttpClient(runContext, httpConfiguration(runContext))) {
-            HttpResponse<String> response = client.request(request, String.class);
-            RES parsedResponse = MAPPER.readValue(response.getBody(), responseType);
+            var response = client.request(request, String.class);
+            var parsedResponse = MAPPER.readValue(response.getBody(), responseType);
             return HttpResponse.<RES> builder()
                 .request(request)
                 .body(parsedResponse)
@@ -195,13 +194,7 @@ public abstract class AbstractFivetranConnection extends Task {
         }
     }
 
-    /**
-     * Builds the HTTP configuration of a call from {@link #options}: the HTTP client owns the retry. Anything the
-     * user set is kept; only unset parts get the plugin defaults, which keep the plugin's former behavior: an
-     * exponential policy from {@code maxAttempts}/{@code initialRetryDelay}, GET/HEAD retried on a 429 or any 5xx,
-     * writes never retried on a status, and only a refused connection retried among transport failures.
-     */
-    HttpConfiguration httpConfiguration(RunContext runContext) throws IllegalVariableEvaluationException {
+    private HttpConfiguration httpConfiguration(RunContext runContext) throws IllegalVariableEvaluationException {
         var builder = this.options != null ? this.options.toBuilder() : HttpConfiguration.builder();
         builder.auth(BasicAuthConfiguration.builder().username(apiKey).password(apiSecret).build());
 
@@ -216,13 +209,12 @@ public abstract class AbstractFivetranConnection extends Task {
             this.options == null || (this.options.getRetryOnStatusCodesByMethod() == null
                 && Objects.equals(this.options.getRetryOnStatusCodes(), defaults.getRetryOnStatusCodes()))
         ) {
-            // Core never retries a write on a status code unless it has an entry here, so the sync trigger is not re-sent.
+            // Writes get no entry, so Kestra never retries the sync trigger on a status code.
             builder.retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", READ_RETRIABLE_CODES, "HEAD", READ_RETRIABLE_CODES)));
         }
 
         if (this.options == null || Objects.equals(this.options.getRetryableTransportFailureMethods(), defaults.getRetryableTransportFailureMethods())) {
-            // Core always retries a refused connection, for any method, since the request never reached Fivetran.
-            // Other transport failures (e.g. a reset) may follow a request Fivetran received, so they are not retried.
+            // Core still retries a refused connection, other failures (e.g. a reset) may follow a request Fivetran received.
             builder.retryableTransportFailureMethods(Property.ofValue(List.of()));
         }
 
@@ -312,8 +304,7 @@ public abstract class AbstractFivetranConnection extends Task {
         }
 
         if (throwable instanceof HttpClientResponseException ex) {
-            int code = ex.getResponse().getStatus().getCode();
-            return code == TOO_MANY_REQUESTS || (code >= SERVER_ERROR_MIN && code <= SERVER_ERROR_MAX);
+            return READ_RETRIABLE_CODES.contains(ex.getResponse().getStatus().getCode());
         }
 
         // Core wraps transport failures inconsistently (HttpClientRequestException for a SocketException
