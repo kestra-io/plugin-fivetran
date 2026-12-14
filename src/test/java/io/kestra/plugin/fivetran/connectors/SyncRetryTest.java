@@ -6,6 +6,8 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.DisplayName;
@@ -476,7 +478,7 @@ class SyncRetryTest {
     void transportFailureExhaustsRetryAndSurfacesRealCause() {
         // Port 1 is never bound, so every attempt gets a connection-refused (a ConnectException, classified
         // transient and retried). After the retry is exhausted, request()'s failureFunction must surface the
-        // real HttpClientException with the connection-refused cause, not leak RetryUtils' RetryFailed.
+        // real HttpClientException with the connection-refused cause, not a generic retry-exhausted wrapper.
         Sync task = Sync.builder()
             .apiKey(Property.ofValue("dummy-api-key"))
             .apiSecret(Property.ofValue("dummy-api-secret"))
@@ -502,7 +504,7 @@ class SyncRetryTest {
     }
 
     @Test
-    @DisplayName("Should use options.retry as the plugin retry policy without stacking core's HTTP retry on it")
+    @DisplayName("Should use options.retry as the HTTP client retry policy in place of maxAttempts")
     void optionsRetryDrivesTheAttemptCount(WireMockRuntimeInfo wmRuntimeInfo) {
         stubFor(get(urlEqualTo("/v2/connectors/" + CONNECTOR_ID)).willReturn(aResponse().withStatus(503)));
 
@@ -517,10 +519,43 @@ class SyncRetryTest {
             .build();
         assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
 
-        // The task's maxAttempts (2) is replaced by options.retry (3), and core's retry is not stacked on top of
-        // it: each attempt costs the same number of requests as without options.
+        // The task's maxAttempts (2) is replaced by options.retry (3): the HTTP client runs a single retry
+        // policy, so each attempt costs the same number of requests as without options.
         var perAttempt = withoutOptions / 2;
         verify(exactly(perAttempt * 3), getRequestedFor(urlEqualTo("/v2/connectors/" + CONNECTOR_ID)));
+    }
+
+    @Test
+    @DisplayName("Should keep the plugin's default status codes when only options.retry is set")
+    void pluginStatusCodesApplyWhenOnlyRetryIsSet(WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/%s".formatted(CONNECTOR_ID));
+        // Core's own default codes (502, 503, 504) would not retry a 500.
+        stubFor(get(connector).willReturn(aResponse().withStatus(500)));
+
+        var options = HttpConfiguration.builder().retry(fastRetry()).build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), options).run(runContext()));
+
+        verify(exactly(3), getRequestedFor(connector));
+    }
+
+    @Test
+    @DisplayName("Should honor user-set status codes over the plugin's defaults")
+    void userStatusCodesAreHonored(WireMockRuntimeInfo wmRuntimeInfo) {
+        var connector = urlEqualTo("/v2/connectors/%s".formatted(CONNECTOR_ID));
+        stubFor(get(connector).willReturn(aResponse().withStatus(500)));
+
+        var byCodes = HttpConfiguration.builder().retry(fastRetry()).retryOnStatusCodes(Property.ofValue(List.of(502))).build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), byCodes).run(runContext()));
+        verify(exactly(1), getRequestedFor(connector));
+
+        resetAllRequests();
+        var byMethod = HttpConfiguration.builder().retry(fastRetry()).retryOnStatusCodesByMethod(Property.ofValue(Map.of("GET", List.of(502)))).build();
+        assertThrows(HttpClientResponseException.class, () -> retryTask(wmRuntimeInfo.getHttpBaseUrl(), byMethod).run(runContext()));
+        verify(exactly(1), getRequestedFor(connector));
+    }
+
+    private static Exponential fastRetry() {
+        return Exponential.builder().interval(Duration.ofMillis(10)).maxInterval(Duration.ofMillis(50)).maxAttempts(3).build();
     }
 
     private static Sync retryTask(String baseUrl, HttpConfiguration options) {
